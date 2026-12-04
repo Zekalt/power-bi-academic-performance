@@ -1,0 +1,117 @@
+// Academic dashboard: DAX and Power Query patterns I wrote for the original
+// report, shown on generic table names. Not run in a .pbix inside this
+// repository; src/metrics.py is the tested reference for the same rules.
+
+// ---------- Risk page: login recency (Power Query M, per student) ----------
+// LoginFlag      = if [DaysSinceLastAccess] = null then 3
+//                  else if [DaysSinceLastAccess] > 30 then 3
+//                  else if [DaysSinceLastAccess] > 7  then 2 else 0
+// RiskScore (0-9) = AttendanceFlag + GradeFlag + LoginFlag
+// RiskTier        = >= 7 "AT RISK", >= 3 "MEDIUM RISK", else "LOW RISK"
+
+// ---------- Engagement page: segment per SUBJECT enrolment (calculated column) ----------
+EngagementSegment =
+SWITCH (
+    TRUE (),
+    ISBLANK ( FactEnrolment[DaysSinceLastAccess] ), "Never accessed",
+    FactEnrolment[DaysSinceLastAccess] <= 7, "Active",
+    FactEnrolment[DaysSinceLastAccess] <= 14, "Slipping",
+    FactEnrolment[DaysSinceLastAccess] <= 30, "At risk",
+    "Disengaged"
+)
+
+Active Students (Unique) =
+CALCULATE ( DISTINCTCOUNT ( FactEnrolment[StudentId] ), FactEnrolment[EngagementSegment] = "Active" )
+
+// Student grain: one outreach headcount even if several subjects are flagged
+Needs Contact Students (Unique) =
+CALCULATE (
+    DISTINCTCOUNT ( FactEnrolment[StudentId] ),
+    FactEnrolment[EngagementSegment] IN { "At risk", "Disengaged", "Never accessed" }
+)
+
+Active % =
+DIVIDE (
+    CALCULATE ( COUNTROWS ( FactEnrolment ), FactEnrolment[EngagementSegment] = "Active" ),
+    COUNTROWS ( FactEnrolment )
+)
+
+// Unit grain: how many units need attention
+Units Below Engagement Threshold =
+COUNTROWS ( FILTER ( VALUES ( DimSubject[SubjectCode] ), CALCULATE ( [Active %] ) < 0.85 ) )
+
+// ---------- Assessment page ----------
+Assessments Due = COUNTROWS ( FactSubmission )      // the full due list, not only what was handed in
+
+Assessments Submitted =
+CALCULATE ( [Assessments Due], FactSubmission[Status] = "submitted" )
+
+Late Submissions =
+CALCULATE ( [Assessments Submitted], FactSubmission[DaysLate] > 0 )
+
+// Counting only "graded" missed items marked through the marking workflow ("released").
+Graded Submissions =
+CALCULATE ( [Assessments Submitted], FactSubmission[GradingStatus] IN { "graded", "released" } )
+
+Submission Rate = DIVIDE ( [Assessments Submitted], [Assessments Due] )
+Late Rate       = DIVIDE ( [Late Submissions], [Assessments Submitted] )
+Graded Rate     = DIVIDE ( [Graded Submissions], [Assessments Submitted] )
+
+SubmissionTimingBucket =      // calculated column; DaysLate = submitted - due (negative = early)
+SWITCH (
+    TRUE (),
+    ISBLANK ( FactSubmission[DaysLate] ), BLANK (),
+    FactSubmission[DaysLate] <= -7, ">= 7d early",
+    FactSubmission[DaysLate] <= -1, "1-7d early",
+    FactSubmission[DaysLate] <= 0, "<1d early",
+    FactSubmission[DaysLate] <= 1, "<1d late",
+    FactSubmission[DaysLate] <= 7, "1-7d late",
+    ">= 7d late"
+)
+
+// ---------- Data quality: LMS set-up gaps ----------
+Assignments Missing Cutoff Date =
+CALCULATE ( COUNTROWS ( DimAssignment ), ISBLANK ( DimAssignment[CutoffDate] ) )
+Assignments With Zero GradeMax =
+CALCULATE ( COUNTROWS ( DimAssignment ), DimAssignment[GradeMax] = 0 )
+Assignments Missing Due Date =
+CALCULATE ( COUNTROWS ( DimAssignment ), ISBLANK ( DimAssignment[DueDate] ) )
+
+// ---------- Grade page: AF and WW come from the student system, the rest is banded from the mark ----------
+// Progression, fail and withdrawal share one base (HD to WW); AF is left out of it and has its own rate.
+Rate Base =
+CALCULATE ( COUNTROWS ( FactResult ), FactResult[GradeBand] IN { "HD", "D", "CR", "P", "F", "WW" } )
+
+Progression Rate =
+DIVIDE ( CALCULATE ( COUNTROWS ( FactResult ), FactResult[GradeBand] IN { "HD", "D", "CR", "P" } ), [Rate Base] )
+
+Fail Rate       = DIVIDE ( CALCULATE ( COUNTROWS ( FactResult ), FactResult[GradeBand] = "F" ), [Rate Base] )
+Withdrawal Rate = DIVIDE ( CALCULATE ( COUNTROWS ( FactResult ), FactResult[GradeBand] = "WW" ), [Rate Base] )
+
+AF Rate =
+DIVIDE (
+    CALCULATE ( COUNTROWS ( FactResult ), FactResult[GradeBand] = "AF" ),
+    CALCULATE ( COUNTROWS ( FactResult ), FactResult[GradeBand] <> "Not graded" )
+)
+
+// ---------- Survey page: 5-point answer to a 0-100 score ----------
+Avg Score = AVERAGEX ( FactSurveyAnswer, ( FactSurveyAnswer[Answer] - 1 ) * 25 )
+Survey Responses = DISTINCTCOUNT ( FactSurveyAnswer[ResponseId] )
+
+// ---------- Attendance page ----------
+Avg Attendance = AVERAGE ( DimStudent[AttendancePct] )
+Attendance Risk = CALCULATE ( COUNTROWS ( DimStudent ), DimStudent[AttendancePct] < 70 )
+Highly Engaged % =
+DIVIDE ( CALCULATE ( COUNTROWS ( DimStudent ), DimStudent[AttendancePct] >= 90 ),
+         CALCULATE ( COUNTROWS ( DimStudent ), NOT ISBLANK ( DimStudent[AttendancePct] ) ) )
+Gender Gap =
+ABS ( CALCULATE ( [Avg Attendance], DimStudent[Gender] = "F" ) - CALCULATE ( [Avg Attendance], DimStudent[Gender] = "M" ) )
+
+// ---------- EFTSL page: 48 credit points = 1.0 EFTSL ----------
+EFTSL = SUMX ( FactResult, FactResult[CreditPoints] / 48 )
+Student Trimesters = COUNTROWS ( SUMMARIZE ( FactResult, FactResult[StudentId], FactResult[Term] ) )
+EFTSL per Student = DIVIDE ( [EFTSL], [Student Trimesters] )
+
+// Cohort load retention: EFTSL at T+n as a share of the cohort's first trimester
+EFTSL % of T0 =
+DIVIDE ( [EFTSL], CALCULATE ( [EFTSL], FactResult[TermsSinceStart] = 0, ALL ( FactResult[TermsSinceStart] ) ) )
